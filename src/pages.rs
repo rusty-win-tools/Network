@@ -1,7 +1,8 @@
 use crate::{
-    ADAPTERS, HISTORY, REPORT, charts,
+    ADAPTERS, CHECKS, HISTORY, REPORT, charts,
     checks::{Batch, Checks, Count, HTTP_URL, HTTPS_URL, LIMIT, Phase, Stage, Stats, Trial, ms},
-    monitor::{Adapter, Kind, OUTAGE_LIMIT, Reach, Session, Signal, Track, rate, span},
+    diagnosis::{self, Tone},
+    monitor::{Adapter, Kind, OUTAGE_LIMIT, Session, Signal, Track, now, rate, span},
     report::{Preview, address_list},
 };
 use pulse_ui::{
@@ -11,52 +12,81 @@ use pulse_ui::{
     },
     panel, section, small,
 };
+use std::time::Instant;
 
 pub fn overview(
     ui: &mut Ui,
     t: Palette,
-    session: &Session,
+    session: Option<&Session>,
+    checks: &Checks,
     selected: &mut Option<u64>,
 ) -> Option<usize> {
     let mut next = None;
+    let at = Instant::now();
+    let diagnosis = diagnosis::assess(session, checks, now(), at);
     panel(ui, t, |ui| {
-        let color = match session.status.map(|s| s.overall()) {
-            Some(Reach::Internet) => t.series[0],
-            Some(Reach::Disconnected) => t.danger,
-            Some(_) => t.warning,
-            None => t.sub,
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(session.summary())
-                    .font(bold(24.))
-                    .color(color),
-            );
-            kit::badge(ui, t, "Windows · NCSI");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(format!("Outages · {}", session.outages.len()))
-                    .clicked()
-                {
-                    next = Some(HISTORY);
-                }
-            });
-        });
+        ui.spacing_mut().item_spacing.y = 6.;
         ui.horizontal_wrapped(|ui| {
-            if let Some(s) = session.status {
-                ui.label(format!("IPv4: {}     IPv6: {}", s.v4.label(), s.v6.label()));
+            kit::badge(ui, t, "Connection diagnosis");
+            ui.add(Label::new(small(t, diagnosis::SCOPE)).wrap());
+        });
+        let color = match diagnosis.tone {
+            Tone::Positive => t.series[0],
+            Tone::Caution => t.warning,
+            Tone::Offline => t.danger,
+            Tone::Unknown => t.ink,
+        };
+        ui.add(Label::new(RichText::new(diagnosis.title).font(bold(23.)).color(color)).wrap());
+        ui.add(Label::new(diagnosis.windows).wrap());
+        ui.add(Label::new(diagnosis.check).wrap());
+        ui.separator();
+        ui.add(
+            Label::new(RichText::new(format!("Next: {}", diagnosis.next)).font(bold(kit::BODY)))
+                .wrap(),
+        );
+        for note in diagnosis.notes {
+            ui.add(Label::new(note).wrap());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("View checks")
+                .on_hover_text("View results without starting a request  (Ctrl+3)")
+                .clicked()
+            {
+                next = Some(CHECKS);
             }
-            ui.label(small(
-                t,
-                "Windows estimate · no automatic online checks by this app",
-            ));
+            let history = session.map_or_else(
+                || "History".into(),
+                |s| format!("Outages · {}", s.outages.len()),
+            );
+            if ui
+                .button(history)
+                .on_hover_text("History  (Ctrl+4)")
+                .clicked()
+            {
+                next = Some(HISTORY);
+            }
+            if ui
+                .button("Preview report")
+                .on_hover_text("Freeze a redacted preview  (Ctrl+5)")
+                .clicked()
+            {
+                next = Some(REPORT);
+            }
         });
     });
 
+    let Some(session) = session else {
+        return next;
+    };
     if let Some(current) = session.selected(*selected) {
         panel(ui, t, |ui| {
             ui.horizontal(|ui| {
-                ui.label(section("Live traffic"));
+                ui.label(section(if session.fresh_at(at) {
+                    "Live traffic"
+                } else {
+                    "Last traffic sample"
+                }));
                 let width = (ui.available_width() - 126.).min(420.);
                 let label = if selected.is_none() {
                     format!("Auto · {}", current.adapter.name)
@@ -104,19 +134,6 @@ pub fn overview(
     } else {
         no_adapters(ui, t, session);
     }
-    panel(ui, t, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(section("What to check"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Preview report").clicked() {
-                    next = Some(REPORT);
-                }
-            });
-        });
-        for guidance in session.guidance() {
-            ui.label(guidance);
-        }
-    });
     next
 }
 
@@ -360,7 +377,7 @@ fn show_batch(ui: &mut Ui, t: Palette, batch: &Batch) {
         ui.horizontal_wrapped(|ui| {
             ui.label(section(format!(
                 "{} · {title}",
-                trial.stamp.format("%H:%M:%S")
+                trial.stamp.format("%m-%d  %H:%M:%S")
             )));
             kit::badge(ui, t, &batch.progress());
         });
@@ -428,7 +445,7 @@ fn show_batch(ui: &mut Ui, t: Palette, batch: &Batch) {
         }
         ui.label(small(
             t,
-            "History keeps timing trends and phase details for finished batches.",
+            "These results describe the round shown, not current PC status. See Overview for the diagnosis or History for trends.",
         ));
     });
 }

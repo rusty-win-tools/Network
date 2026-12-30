@@ -1,5 +1,6 @@
 use crate::{
     checks::{Checks, Phase, Stats, ms},
+    diagnosis,
     monitor::{Kind, Session, Stamp, now, rate, span},
 };
 use pulse_ui::egui::Context;
@@ -10,6 +11,7 @@ use std::{
     path::Path,
     sync::mpsc,
     thread,
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -34,23 +36,38 @@ pub fn address_list(values: &[String], detailed: bool) -> String {
 
 impl Preview {
     pub fn capture(session: Option<&Session>, checks: &Checks, detailed: bool) -> Self {
+        let stamp = now();
+        let diagnosis = diagnosis::assess(session, checks, stamp, Instant::now());
         let mut text = format!(
             "Rusty Network {}  |  {}\n",
             env!("CARGO_PKG_VERSION"),
-            timestamp(now())
+            timestamp(stamp)
         );
         text.push_str(if detailed {
             "PRIVATE: includes adapter names, descriptions and IP configuration.\n"
         } else {
             "Redacted: adapter names, identifiers and addresses omitted.\n"
         });
+        writeln!(
+            text,
+            "\nCONNECTION DIAGNOSIS  |  At capture\n{}\n{}\n{}\n{}\nNext: {}",
+            diagnosis::SCOPE,
+            diagnosis.title,
+            diagnosis.windows,
+            diagnosis.check,
+            diagnosis.next
+        )
+        .unwrap();
+        for note in diagnosis.notes {
+            writeln!(text, "- {note}").unwrap();
+        }
         if let Some(session) = session {
             append_local(&mut text, session, detailed);
         } else {
             text.push_str("\nNo local Windows sample available.\n");
         }
 
-        text.push_str("\nONLINE CHECKS  |  This session, oldest first\n");
+        text.push_str("\nONLINE CHECKS  |  Session history, oldest first\n");
         if checks.running() {
             text.push_str("An in-progress batch is not included.\n");
         } else if let Some(batch) = &checks.latest {
@@ -95,9 +112,6 @@ impl Preview {
                     }
                 }
             }
-            if let Some(last) = checks.history.back() {
-                writeln!(text, "Most recent result: {}", last.diagnosis().1).unwrap();
-            }
         }
         Self { text, detailed }
     }
@@ -120,9 +134,6 @@ fn append_local(text: &mut String, session: &Session, detailed: bool) {
             status.v6.label()
         )
         .unwrap();
-    }
-    for note in session.guidance() {
-        writeln!(text, "- {note}").unwrap();
     }
     text.push_str("\nADAPTERS  |  Receive / send; cumulative counters reported by Windows\n");
     if session.interfaces().is_empty() {
@@ -152,7 +163,7 @@ fn append_local(text: &mut String, session: &Session, detailed: bool) {
             writeln!(text, "  Signal: {}", a.signal.label()).unwrap();
         }
         if let Some(r) = track.rate() {
-            writeln!(text, "  Current: {} / {}", rate(r.rx), rate(r.tx)).unwrap();
+            writeln!(text, "  At sample: {} / {}", rate(r.rx), rate(r.tx)).unwrap();
         }
         writeln!(
             text,

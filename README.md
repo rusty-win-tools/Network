@@ -1,18 +1,42 @@
-# Rusty Network
-
-![Rusty Network](docs/images/banner.svg)
-
-[Download the latest Windows release](https://github.com/rusty-win-tools/Network/releases/latest). Extract the ZIP for your PC (x64 or ARM64) and open `Network.exe`.
+<p align="center"><img src="docs/images/banner.svg" width="100%" alt="Rusty Network: Check your connection, adapters and internet access"></p>
+<h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Rusty Network</h1>
+<p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#diagnose-a-connection">Diagnose a connection</a> &middot; <a href="#optional-online-checks">Optional online checks</a> &middot; <a href="#keyboard">Shortcuts</a> &middot; <a href="#privacy">Privacy</a> &middot; <a href="#build-and-test">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Network/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
 
 Rusty Network reads this PC's Windows connectivity status and interface counters. **It makes no online check on startup, when refreshing, or on a timer.** Windows may perform its own connectivity checks independently.
 
+## Windows downloads
+
+Sign in to GitHub with access to this repository. Check **Settings > System > About > System type** if you're unsure which file to use.
+
+| Your PC | Installer | Portable |
+| --- | --- | --- |
+| Intel or AMD (x64) | [Install x64](https://github.com/rusty-win-tools/Network/releases/latest/download/Network-windows-x64.msi) | [x64 ZIP](https://github.com/rusty-win-tools/Network/releases/latest/download/Network-windows-x64.zip) |
+| Windows on Arm (ARM64) | [Install ARM64](https://github.com/rusty-win-tools/Network/releases/latest/download/Network-windows-arm64.msi) | [ARM64 ZIP](https://github.com/rusty-win-tools/Network/releases/latest/download/Network-windows-arm64.zip) |
+
+- **Installer:** Close the app before updating. Run the MSI, then open **Rusty Network** from Start. It installs for your account only. Uninstall in **Settings > Apps** without removing your data or portable copies.
+- **Portable:** Extract the ZIP to a folder and run `Network.exe`. No setup is required.
+
+The [latest release](https://github.com/rusty-win-tools/Network/releases/latest) includes standalone executables and checksums.
+To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt`.
+
 ## Diagnose a connection
 
-1. **Overview** shows the best connectivity level Windows reports for IPv4 and IPv6 through Network List Manager / NCSI. A local network connection does not imply internet access. An unavailable Windows status is not counted as an outage.
+1. Start with **Overview → Connection diagnosis**. Read the headline, the Windows and optional check evidence, then **Next**. **View checks** opens the results and request description without contacting anyone.
 2. Choose an adapter above **Live traffic**. Hover over the plot for times and rates. Automatic selection favors a connected interface with a configured gateway, then hardware. It is a viewing preference, not the default route.
 3. **Adapters** compares Ethernet, Wi-Fi and other interfaces. Select a row to inspect negotiated receive/send speeds, MTU, cumulative errors and discards. **Show addresses** reveals local IPs and prefix lengths, configured gateways and DNS servers. These are Windows settings, not tests of those addresses.
 4. **History** shows up to 64 observed periods without Windows-reported internet access, and the last 60 rounds of finished or cancelled online checks. Expand a round for its phase results. History lasts only while the app is open.
-5. **Report** freezes a text preview. Choose **Update preview** for a new snapshot. Copy it to the clipboard or use **Save as** to write a new UTF-8 `.txt` file. Existing files are not replaced.
+5. **Report** freezes a text preview, including the diagnosis at capture. Choose **Update preview** for a new snapshot. Copy it to the clipboard or use **Save as** to write a new UTF-8 `.txt` file. Existing files are not replaced.
+
+### Read the connection diagnosis
+
+The diagnosis is for **the whole PC**, not the adapter displayed under Live traffic. It interprets existing readings only. It never starts a request, changes a setting or selects a route.
+
+- **Offline or unknown?** Windows reports its best connectivity level across IPv4 and IPv6 (Network List Manager / NCSI). If disconnected, check Wi-Fi, airplane mode or your cable. A connected adapter alone does not prove internet access. Missing Windows status isn't an outage. Samples over five seconds old are excluded; **F5** refreshes local readings only.
+- **Weak Wi-Fi?** This describes a connected Wi-Fi adapter, not necessarily the one carrying your traffic. If you're using Wi-Fi, try moving closer to the router.
+- **Name lookup or sign-in?** A failed lookup (DNS) can affect just the test name. A changed page, redirect or sign-in response may mean a network sign-in prompt or a filter. Check the Windows prompt only on a network you trust.
+- **Conflicting results?** A secure reply (HTTPS), even an error status, means that one secure site answered at that time. It doesn't prove every app works. A failed test alone doesn't mean you're offline: a blocked site or a required proxy can also explain it.
+
+Only the **last round of the latest fully finished batch** is considered, for up to two minutes from that round's start. A new batch, cancellation, partial result or old timestamp never falls back to an earlier success. A gap in Windows sampling or an observed change in connectivity status, connected adapters or their IP configuration also rules out earlier results. Not every network change is visible. **History** and the report's history section retain recorded outcomes separately.
 
 ### Interpreting local readings
 
@@ -45,6 +69,8 @@ The app does not scan for devices or Wi-Fi networks, inspect packets, read crede
 
 ## Keyboard
 
+Use **Tab** or **Shift+Tab** to move between controls and **Enter** to activate a focused button. On Overview, **Ctrl+3**, **Ctrl+4** and **Ctrl+5** open the same destinations as **View checks**, **Outages** and **Preview report**.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+1 through Ctrl+5 | Overview, Adapters, Online checks, History, Report |
@@ -66,3 +92,16 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 The release script builds the native architecture by default; `-Architecture x64` or `-Architecture arm64` selects a target with the corresponding Rust and MSVC components installed. Tests use synthetic Windows records, scripted timing and cancellation, in-memory responses, a loopback-only HTTP fixture and a disposable synthetic report. They do not query the PC's network configuration or contact the published destinations.
+
+### Build the Windows installer
+
+From the repository root in PowerShell 7.3 or later, with the .NET 8 SDK or newer:
+
+```powershell
+.\release.ps1 -Architecture x64
+.\installer\build.ps1 -Architecture x64
+```
+
+Use `arm64` in both commands for Windows on Arm. The installer script restores WiX 5.0.2
+in a temporary folder and checks the packaged executable against the ZIP before writing
+the MSI to `dist`.

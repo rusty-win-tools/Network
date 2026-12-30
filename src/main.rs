@@ -2,6 +2,7 @@
 
 mod charts;
 mod checks;
+mod diagnosis;
 mod local;
 mod monitor;
 mod pages;
@@ -11,13 +12,16 @@ mod tests;
 
 use checks::{Checks, Count};
 use local::Monitor;
-use monitor::{GAP, Session};
+use monitor::Session;
 use pulse_ui::{
     self as kit, Shell, eframe,
     egui::{self, Align, Context, Key, Layout, Modifiers, ScrollArea, Ui},
 };
 use report::Preview;
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 const OVERVIEW: usize = 0;
 const ADAPTERS: usize = 1;
@@ -305,41 +309,47 @@ impl App {
 
     fn content(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
-        if matches!(self.page, OVERVIEW | ADAPTERS | HISTORY)
+        if matches!(self.page, ADAPTERS | HISTORY)
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.sampled.elapsed() > GAP)
+                .is_some_and(|s| !s.fresh_at(Instant::now()))
         {
             ui.colored_label(
                 t.warning,
                 "Windows data is stale. Showing the last sample. Press F5 to request new readings.",
             );
         }
+        if matches!(self.page, OVERVIEW | ADAPTERS) && self.session.is_none() {
+            if self.monitor.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading Windows network status…");
+                });
+            } else {
+                kit::empty(
+                    ui,
+                    t,
+                    "\u{e7ba}",
+                    "Monitor unavailable",
+                    "Press F5 to retry starting the Windows monitor.",
+                );
+            }
+        }
         match self.page {
-            OVERVIEW | ADAPTERS => {
-                let Some(session) = &self.session else {
-                    if self.monitor.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Reading Windows network status…");
-                        });
-                    } else {
-                        kit::empty(
-                            ui,
-                            t,
-                            "\u{e7ba}",
-                            "Monitor unavailable",
-                            "Press F5 to retry starting the Windows monitor.",
-                        );
-                    }
-                    return;
-                };
-                if self.page == OVERVIEW {
-                    if let Some(page) = pages::overview(ui, t, session, &mut self.adapter) {
-                        self.navigate(page);
-                    }
-                } else {
+            OVERVIEW => {
+                if let Some(page) = pages::overview(
+                    ui,
+                    t,
+                    self.session.as_ref(),
+                    &self.checks,
+                    &mut self.adapter,
+                ) {
+                    self.navigate(page);
+                }
+            }
+            ADAPTERS => {
+                if let Some(session) = &self.session {
                     pages::adapters(ui, t, session, &mut self.adapter, &mut self.show_ips);
                 }
             }

@@ -125,7 +125,7 @@ impl Signal {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Addresses {
     pub local: Vec<String>,
     pub gateways: Vec<String>,
@@ -270,6 +270,7 @@ pub struct Outage {
 #[derive(Clone)]
 pub struct Session {
     pub since: Stamp,
+    pub stable_since: Stamp,
     pub stamp: Stamp,
     pub sampled: Instant,
     pub status: Option<Status>,
@@ -281,6 +282,7 @@ impl Session {
     pub fn new(stamp: Stamp, sampled: Instant) -> Self {
         Self {
             since: stamp,
+            stable_since: stamp,
             stamp,
             sampled,
             status: None,
@@ -322,6 +324,7 @@ impl Session {
             }
         }
 
+        let mut changed = self.tracks.is_some() != adapters.is_some();
         let mut prior: HashMap<_, _> = self
             .tracks
             .take()
@@ -332,9 +335,25 @@ impl Session {
         self.tracks = adapters.map(|mut rows| {
             rows.sort_by(|a, b| a.priority().cmp(&b.priority()));
             rows.into_iter()
-                .map(|a| Track::update(prior.remove(&a.id), a, at, stamp))
+                .map(|a| {
+                    let previous = prior.remove(&a.id);
+                    let active = previous.as_ref().filter(|t| t.adapter.up());
+                    if active.map(|t| &t.adapter.addresses) != a.up().then_some(&a.addresses) {
+                        changed = true;
+                    }
+                    Track::update(previous, a, at, stamp)
+                })
                 .collect()
         });
+        // Don't carry a check across a break in the readings or a change of connection.
+        if changed
+            || prior.values().any(|t| t.adapter.up())
+            || self.status != status
+            || elapsed > GAP
+            || stamp < self.stamp
+        {
+            self.stable_since = stamp;
+        }
         self.stamp = stamp;
         self.sampled = at;
         self.status = status;
@@ -342,6 +361,11 @@ impl Session {
 
     pub fn interfaces(&self) -> &[Track] {
         self.tracks.as_deref().unwrap_or_default()
+    }
+
+    pub fn fresh_at(&self, at: Instant) -> bool {
+        at.checked_duration_since(self.sampled)
+            .is_some_and(|age| age <= GAP)
     }
 
     pub fn selected(&self, id: Option<u64>) -> Option<&Track> {
@@ -364,43 +388,28 @@ impl Session {
             .map(|t| &t.adapter)
             .filter(|a| a.up())
             .collect();
-        if self.status.is_none() {
-            notes.push("Network List Manager did not respond. Refresh, or check the network indicator in Windows.");
-        }
-        if self.tracks.is_none() {
-            notes.push("Windows could not read adapter counters. Refresh to try again.");
-        } else if active.is_empty() {
-            notes.push(
-                "No active link reported. Check the Ethernet cable, Wi-Fi and airplane mode.",
-            );
-        } else if self.status.is_some_and(|s| s.overall() != Reach::Internet) {
+        if !active.is_empty() && self.status.is_some_and(|s| s.overall() != Reach::Internet) {
             if active.iter().all(|a| {
                 a.addresses
                     .as_ref()
                     .is_some_and(|ip| ip.gateways.is_empty())
             }) {
-                notes.push("No gateway listed on an active adapter. Check your router or VPN and IP assignment in Windows.");
+                notes.push("No gateway listed on any connected adapter. Check your router or ask the network owner about access.");
             }
             if active
                 .iter()
                 .all(|a| a.addresses.as_ref().is_some_and(|ip| ip.dns.is_empty()))
             {
-                notes.push("No DNS servers listed. Check automatic network configuration or ask your administrator.");
-            }
-            if notes.is_empty() {
-                notes.push("A link is up, but Windows reports no internet. Check for network sign-in or try the optional online checks.");
+                notes.push("No DNS servers listed on any connected adapter. Ask the network owner how names should be looked up.");
             }
         }
         if active
             .iter()
-            .any(|a| matches!(a.signal, Signal::Dbm(v) if v < -74))
+            .any(|a| a.kind == Kind::Wifi && matches!(a.signal, Signal::Dbm(v) if v < -74))
         {
             notes.push(
-                "Weak Wi-Fi reported. Move closer to the access point or compare with Ethernet.",
+                "Weak Wi-Fi on a connected adapter. If you use Wi-Fi, move closer to the router or try a cable.",
             );
-        }
-        if notes.is_empty() {
-            notes.push("Windows reports internet access. If just one app fails, check that service, your VPN or proxy.");
         }
         notes
     }

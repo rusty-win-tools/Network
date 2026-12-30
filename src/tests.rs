@@ -1,8 +1,9 @@
 use crate::{
-    checks::{Checks, Measurement, Outcome, Trial},
+    checks::{Batch, Checks, Count, Measurement, Outcome, Stage, Trial},
+    diagnosis::{Tone, assess},
     monitor::{
         Adapter, Addresses, End, Kind, Link, OUTAGE_LIMIT, Pair, Reach, Session, Signal, Stamp,
-        Status, WINDOW,
+        Status, WINDOW, now,
     },
     report::Preview,
 };
@@ -38,6 +39,27 @@ fn state(reach: Reach) -> Status {
         v4: reach,
         v6: Reach::Disconnected,
     }
+}
+
+fn completed(when: Stamp, start: Instant, outcomes: [Outcome; 3]) -> Checks {
+    let trial = Trial {
+        stamp: when,
+        phases: outcomes.map(|outcome| {
+            Some(Measurement {
+                outcome,
+                elapsed: Duration::from_millis(120),
+            })
+        }),
+    };
+    let mut checks = Checks::default();
+    checks.history.push_back(trial.clone());
+    checks.latest = Some(Batch {
+        count: Count::Once,
+        trials: vec![trial],
+        stage: Stage::Complete,
+        step_start: start.into(),
+    });
+    checks
 }
 
 #[test]
@@ -186,10 +208,20 @@ fn guidance_distinguishes_known_configuration_gaps_from_missing_permission() {
     wifi.signal = Signal::Dbm(-82);
     let local = Some(state(Reach::Local));
     session.observe(stamp(0), start, local, Some(vec![wifi.clone()]));
-    let notes = session.guidance().join(" ");
+    let checks = Checks::default();
+    let notes = assess(Some(&session), &checks, stamp(0), start)
+        .notes
+        .join(" ");
     assert!(
         notes.contains("No gateway") && notes.contains("No DNS") && notes.contains("Weak Wi-Fi")
     );
+    let stale = assess(
+        Some(&session),
+        &checks,
+        stamp(6),
+        start + Duration::from_secs(6),
+    );
+    assert!(stale.notes.is_empty());
     wifi.signal = Signal::Denied;
     wifi.addresses = None;
     session.observe(
@@ -198,45 +230,211 @@ fn guidance_distinguishes_known_configuration_gaps_from_missing_permission() {
         local,
         Some(vec![wifi]),
     );
-    let notes = session.guidance().join(" ");
+    let notes = assess(
+        Some(&session),
+        &checks,
+        stamp(1),
+        start + Duration::from_secs(1),
+    )
+    .notes
+    .join(" ");
     assert!(
         !notes.contains("No gateway") && !notes.contains("No DNS") && !notes.contains("Weak Wi-Fi")
     );
 }
 
 #[test]
-fn report_is_a_snapshot_with_allow_listed_fields_and_no_identifiers_by_default() {
+fn missing_or_stale_windows_readings_are_not_an_outage() {
     let start = Instant::now();
     let mut session = Session::new(stamp(0), start);
+    let checks = Checks::default();
+    session.observe(stamp(0), start, None, None);
+    let missing = assess(Some(&session), &checks, stamp(0), start);
+    assert_eq!(missing.tone, Tone::Unknown);
+    assert!(missing.windows.contains("unavailable"));
+
+    let mut a = fixture(1);
+    a.link = Link::Down;
+    session.observe(
+        stamp(0),
+        start,
+        Some(state(Reach::Disconnected)),
+        Some(vec![a]),
+    );
+    let offline = assess(Some(&session), &checks, stamp(0), start);
+    assert_eq!(offline.tone, Tone::Offline);
+    assert!(offline.next.contains("cable"));
+    let stale = assess(
+        Some(&session),
+        &checks,
+        stamp(6),
+        start + Duration::from_secs(6),
+    );
+    assert_eq!(stale.tone, Tone::Unknown);
+    assert!(stale.windows.contains("stale") && stale.next.contains("F5"));
+}
+
+#[test]
+fn checks_expire_and_do_not_carry_across_a_connection_change() {
+    use Outcome::*;
+    let start = Instant::now();
+    let checks = completed(stamp(1), start, [Resolved, Expected, Secure(200)]);
+    let mut session = Session::new(stamp(0), start);
+    let mut a = fixture(1);
+    session.observe(stamp(0), start, None, Some(vec![a.clone()]));
+    a.bytes.rx += 800;
+    session.observe(
+        stamp(2),
+        start + Duration::from_secs(2),
+        None,
+        Some(vec![a.clone()]),
+    );
+    let at = |s: Option<&Session>, seconds| {
+        assess(
+            s,
+            &checks,
+            stamp(seconds),
+            start + Duration::from_secs(seconds),
+        )
+    };
+    assert_eq!(at(Some(&session), 2).tone, Tone::Positive);
+    a.link = Link::Down;
+    session.observe(
+        stamp(3),
+        start + Duration::from_secs(3),
+        None,
+        Some(vec![a]),
+    );
+    let changed = at(Some(&session), 3);
+    assert_eq!(changed.tone, Tone::Unknown);
+    assert!(changed.check.contains("changed"));
+    assert_eq!(at(None, 0).tone, Tone::Unknown);
+    assert_eq!(at(None, 122).tone, Tone::Unknown);
+}
+
+#[test]
+fn a_previous_success_never_fills_in_for_a_cancelled_or_partial_batch() {
+    use Outcome::*;
+    let start = Instant::now();
+    let mut checks = completed(stamp(0), start, [Resolved, Expected, Secure(200)]);
+    let current = |c: &Checks| assess(None, c, stamp(0), start);
+    for stage in [Stage::Waiting, Stage::Cancelled] {
+        checks.latest.as_mut().unwrap().stage = stage;
+        assert_eq!(current(&checks).tone, Tone::Unknown);
+    }
+    let batch = checks.latest.as_mut().unwrap();
+    batch.stage = Stage::Complete;
+    batch.count = Count::Three;
+    assert_eq!(current(&checks).tone, Tone::Unknown);
+    let batch = checks.latest.as_mut().unwrap();
+    batch.count = Count::Once;
+    batch.trials[0].phases[1] = None;
+    assert_eq!(current(&checks).tone, Tone::Unknown);
+    checks.latest = None;
+    assert_eq!(current(&checks).tone, Tone::Unknown);
+}
+
+#[test]
+fn only_the_final_round_of_a_finished_batch_informs_the_diagnosis() {
+    use Outcome::*;
+    let start = Instant::now();
+    let mut checks = completed(stamp(0), start, [Resolved, Expected, Secure(200)]);
+    let batch = checks.latest.as_mut().unwrap();
+    batch.count = Count::Three;
+    batch.trials.resize(3, batch.trials[0].clone());
+    batch.trials[2].phases[2].as_mut().unwrap().outcome = Timeout;
+    let final_round = assess(None, &checks, stamp(0), start);
+    assert_eq!(final_round.tone, Tone::Caution);
+    assert!(final_round.check.contains("timed out") && !final_round.check.contains("HTTPS 200"));
+
+    checks.latest.as_mut().unwrap().trials[0].phases[0]
+        .as_mut()
+        .unwrap()
+        .outcome = Cancelled;
+    assert_eq!(assess(None, &checks, stamp(0), start).tone, Tone::Unknown);
+}
+
+#[test]
+fn independent_secure_replies_and_windows_estimates_can_disagree() {
+    use Outcome::*;
+    let start = Instant::now();
+    let mut session = Session::new(stamp(0), start);
+    session.observe(
+        stamp(0),
+        start,
+        Some(state(Reach::Local)),
+        Some(vec![fixture(1)]),
+    );
+    let checks = completed(stamp(0), start, [Resolved, Expected, Secure(503)]);
+    let replied = assess(Some(&session), &checks, stamp(0), start);
+    assert_eq!(replied.tone, Tone::Caution);
+    assert!(replied.title.contains("despite") && replied.check.contains("error (HTTPS 503)"));
+
+    session.observe(stamp(0), start, Some(state(Reach::Internet)), None);
+    let checks = completed(stamp(0), start, [Resolved, Expected, Timeout]);
+    let timeout = assess(Some(&session), &checks, stamp(0), start);
+    assert_eq!(timeout.tone, Tone::Caution);
+    assert!(
+        timeout.title.contains("Windows reports internet") && timeout.check.contains("timed out")
+    );
+}
+
+#[test]
+fn name_lookup_sign_in_and_client_errors_have_distinct_advice() {
+    use Outcome::*;
+    let start = Instant::now();
+    let result = |outcomes| {
+        let checks = completed(stamp(0), start, outcomes);
+        assess(None, &checks, stamp(0), start)
+    };
+    let dns = result([Timeout, Skipped, Secure(200)]);
+    assert!(dns.next.contains("DNS") && dns.next.contains("filtered"));
+    assert!(dns.check.contains("skipped") && dns.check.contains("HTTPS 200"));
+    for outcome in [Changed, Status(302), Status(511)] {
+        let portal = result([Resolved, outcome, Secure(200)]);
+        assert!(portal.title.contains("may need sign-in") && portal.next.contains("filter"));
+    }
+    for outcome in [BodyError, Status(503), TransportError] {
+        let http = result([Resolved, outcome, Secure(200)]);
+        assert!(!http.title.contains("sign-in") && http.next.contains("plain HTTP"));
+    }
+    let client = result([Resolved, Expected, ClientError]);
+    assert_eq!(client.tone, Tone::Unknown);
+    assert!(client.check.contains("couldn't start") && client.next.contains("retry"));
+}
+
+#[test]
+fn report_is_a_snapshot_with_allow_listed_fields_and_no_identifiers_by_default() {
+    let start = Instant::now();
+    let when = now();
+    let mut session = Session::new(when, start);
     let mut adapter = fixture(829_347_651);
     adapter.addresses = Some(Addresses {
         local: vec!["192.0.2.9/24".into(), "2001:db8::42/64".into()],
         gateways: vec!["192.0.2.1".into()],
         dns: vec!["2001:db8::53%9".into()],
     });
-    session.observe(
-        stamp(0),
+    session.observe(when, start, Some(state(Reach::Local)), Some(vec![adapter]));
+    let mut checks = completed(
+        when,
         start,
-        Some(state(Reach::Local)),
-        Some(vec![adapter]),
-    );
-    let mut checks = Checks::default();
-    checks.history.push_back(Trial {
-        stamp: stamp(1),
-        phases: [
+        [
             Outcome::Resolved,
             Outcome::Status(302),
             Outcome::Secure(204),
-        ]
-        .map(|outcome| {
-            Some(Measurement {
-                outcome,
-                elapsed: Duration::from_millis(120),
-            })
-        }),
-    });
+        ],
+    );
+    let expected = assess(Some(&session), &checks, when, start);
     let redacted = Preview::capture(Some(&session), &checks, false);
     let detailed = Preview::capture(Some(&session), &checks, true);
+    for line in [
+        expected.title,
+        &expected.windows,
+        &expected.check,
+        expected.next,
+    ] {
+        assert!(redacted.text.contains(line) && detailed.text.contains(line));
+    }
     for value in [
         "Fixture-NIC",
         "829347651",
@@ -250,12 +448,14 @@ fn report_is_a_snapshot_with_allow_listed_fields_and_no_identifiers_by_default()
         assert!(detailed.text.contains(value));
     }
     session.observe(
-        stamp(2),
+        when + Duration::from_secs(2),
         start + Duration::from_secs(2),
         Some(state(Reach::Internet)),
         None,
     );
+    checks.latest = None;
     checks.history.clear();
+    assert!(redacted.text.contains("may need sign-in"));
     assert!(redacted.text.contains("Local: 2 configured"));
     assert!(redacted.text.contains("Possible sign-in"));
     assert!(redacted.text.contains("120 ms"));
