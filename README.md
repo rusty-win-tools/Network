@@ -80,6 +80,16 @@ Use **Tab** or **Shift+Tab** to move between controls and **Enter** to activate 
 | Esc | Dismiss the confirmation or stop running checks |
 | Ctrl+Shift+C / Ctrl+S | Copy / save the frozen preview on Report |
 
+## Worksets and offline guide
+
+Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
+saved worksets and the built-in guide. Press Enter to open the first matching page.
+Choose **Build**, add pages in the order you use them, rearrange the steps and
+save a named workset. Reopen it under **Saved** and choose a step to go there.
+Press **Ctrl+Alt+J** again to pick up at the next step. A step changes the view;
+it never automatically runs a command. Up to 24 worksets are stored locally in
+`worksets.txt` alongside appearance settings.
+
 ## Build and test
 
 Use Windows 10 or 11, current stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools and a Windows SDK including the resource compiler. The UI is the vendored `pulse_ui` crate (eframe/egui). The app uses Windows IP Helper, Native Wi-Fi and COM, `reqwest` with native TLS, Tokio, `chrono` and the `rfd` Windows save dialog. No separate service, runtime account or API key is required.
