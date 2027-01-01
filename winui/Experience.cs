@@ -21,30 +21,43 @@ public sealed partial class MainWindow
 
     private readonly DispatcherTimer networkTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly ToggleSwitch monitor = new() { OnContent = "Live", OffContent = "Live", MinWidth = 88 };
+    private readonly FontIcon diagnosisIcon = new() { Glyph = "\uE774", FontSize = 18 };
     private readonly TextBlock status = Heading("Check this PC’s connection");
-    private readonly TextBlock statusLine = Caption("Select Refresh or turn on Live to read local Windows counters.");
-    private readonly TextBlock advice = Message("Refresh reads Windows only. Optional Microsoft checks always require a separate review.");
+    private readonly TextBlock statusLine = Note("Windows counters show local traffic and connection status.");
+    private readonly TextBlock evidence = Message("Online checks are optional. You’ll review the requests before contacting Microsoft.");
+    private readonly TextBlock advice = Message("Refresh (F5) for a local reading or turn on Live to sample every second.");
     private readonly ProgressBar reading = new() { Visibility = Visibility.Collapsed, IsIndeterminate = true };
-    private readonly TextBlock lastReading = Caption("Not sampled yet");
-    private readonly ComboBox adapterChoice = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly ListView adapters = new() { MaxHeight = 225, SelectionMode = ListViewSelectionMode.Single };
-    private readonly TextBlock adapterEmpty = Message("Refresh to see the adapters on this PC.");
+    private readonly TextBlock lastReading = Note("Not sampled yet");
+    private readonly ComboBox adapterChoice = new()
+    {
+        HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "No adapter selected", IsEnabled = false
+    };
+    private readonly ListView adapters = new() { MaxHeight = 420, SelectionMode = ListViewSelectionMode.Single };
+    private readonly Border adapterEmpty = new();
+    private readonly Border inspectorHint = EmptyInset("\uE9D5", "Adapter details",
+        "Select an adapter to inspect its link, counters and IP configuration.");
     private readonly TextBlock selectedName = Heading("");
     private readonly TextBlock counters = Message("");
+    private readonly TextBlock configuration = Message("");
+    private readonly RateCells speed = new(), bytes = new(), errors = new(), discards = new();
     private readonly TextBlock signalNote = Message("");
     private readonly ProgressBar signalMeter = new() { Maximum = 100 };
     private readonly TextBlock reveal = Message("");
+    private Button? revealAction;
     private readonly StackPanel details = new() { Spacing = 10, Visibility = Visibility.Collapsed };
-    private readonly TextBlock receive = Heading("—");
-    private readonly TextBlock send = Heading("—");
-    private readonly TextBlock graphScale = Caption("Turn on Live for a two-minute history.");
+    private readonly TextBlock receive = Figure(), send = Figure();
+    private readonly TextBlock graphScale = Note("");
     private readonly TextBlock linkSummary = Message("");
     private readonly TextBlock trafficTitle = Heading("Adapter traffic");
-    private readonly Canvas graph = new() { Height = 104, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+    private readonly Canvas graph = new() { Height = 168, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+    private readonly Border trafficPlot = new();
+    private readonly Border waitingForTraffic = EmptyInset("\uE9D9", "Waiting for traffic",
+        "Turn on Live or refresh twice within five seconds on a connected adapter.");
     private readonly ToolTip sampleTip = new();
-    private readonly StackPanel periods = new() { Spacing = 8 };
-    private readonly TextBlock historyNote = Message("Start Live on Overview to record changes while the window is open.");
-    private TextBlock[] adapterRows = [];
+    private readonly StackPanel periods = new() { Spacing = 6 };
+    private TextBlock? latestDuration;
+    private readonly TextBlock historyNote = Note("Turn on Live on Overview to record changes while this window is open.");
+    private RateCells[] adapterRows = [];
     private double chartSeconds = 120;
     private Snapshot? snapshot;
     private Adapter? current;
@@ -53,10 +66,69 @@ public sealed partial class MainWindow
     private int revealVersion;
 
     private static TextBlock Message(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
+
+    private static Border EmptyInset(string glyph, string title, string message)
+    {
+        var hint = RustyUi.Empty(glyph, title, message);
+        hint.Style = StyleFor("Inset");
+        return hint;
+    }
+
+    private static TextBlock Note(string text)
+    {
+        var note = Caption(text);
+        note.TextWrapping = TextWrapping.Wrap;
+        note.TextTrimming = TextTrimming.None;
+        return note;
+    }
+
+    private static TextBlock Figure()
+    {
+        var value = RustyUi.Cell("—", numeric: true);
+        value.FontSize = 18;
+        value.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        return value;
+    }
+
+    private static StackPanel Group(params UIElement[] children)
+    {
+        var panel = new StackPanel { Spacing = 8 };
+        foreach (var child in children) panel.Children.Add(child);
+        return panel;
+    }
+
+    private static Grid RateRow(FrameworkElement label, FrameworkElement rx, FrameworkElement tx) =>
+        RustyUi.Cells((label, 1.45), (rx, 1), (tx, 1));
+
+    private static Grid RateHeading(string title) => RateRow(RustyUi.Cell(title, muted: true),
+        RustyUi.Cell("Receive", true, true), RustyUi.Cell("Send", true, true));
+
+    private sealed class RateCells
+    {
+        public TextBlock Rx { get; } = RustyUi.Cell("", numeric: true);
+        public TextBlock Tx { get; } = RustyUi.Cell("", numeric: true);
+
+        public Grid Counter(string name)
+        {
+            Rx.IsTextSelectionEnabled = Tx.IsTextSelectionEnabled = true;
+            Rx.TextWrapping = Tx.TextWrapping = TextWrapping.Wrap;
+            Rx.TextTrimming = Tx.TextTrimming = TextTrimming.None;
+            return RateRow(Message(name), Rx, Tx);
+        }
+
+        public void Update(string? pair)
+        {
+            var values = pair?.Split(" / ", 2, StringSplitOptions.TrimEntries);
+            Rx.Text = values?[0] ?? "—";
+            Tx.Text = values?.ElementAtOrDefault(1) ?? "—";
+        }
+    }
+
     private static ScrollViewer PanelPage(params UIElement[] children)
     {
-        var panel = new StackPanel { Spacing = 14, Padding = new(0, 0, 12, 18) };
-        foreach (var child in children) panel.Children.Add(child);
+        var panel = Group(children);
+        panel.Spacing = 12;
+        panel.Padding = new(0, 0, 8, 12);
         return new ScrollViewer { Content = panel };
     }
 
@@ -88,6 +160,7 @@ public sealed partial class MainWindow
         };
         networkTimer.Tick += async (_, _) => await GuardAsync(() => ReadNetworkAsync(false));
         AddAccelerator(VirtualKey.F5, VirtualKeyModifiers.None, async () => await GuardAsync(() => ReadNetworkAsync(true)));
+        Root.ActualThemeChanged += (_, _) => { DrawTraffic(); DrawChecks(); };
         graph.SizeChanged += (_, _) => DrawTraffic();
         ToolTipService.SetToolTip(graph, sampleTip);
         graph.PointerMoved += (_, args) =>
@@ -101,57 +174,48 @@ public sealed partial class MainWindow
         };
         adapters.SelectionChanged += (_, _) => PinAdapter(adapters.SelectedIndex);
         adapterChoice.SelectionChanged += (_, _) => PinAdapter(adapterChoice.SelectedIndex);
-        status.FontSize = 26;
-        status.TextWrapping = TextWrapping.Wrap;
-        statusLine.TextWrapping = TextWrapping.Wrap;
-        statusLine.TextTrimming = TextTrimming.None;
-        counters.IsTextSelectionEnabled = reveal.IsTextSelectionEnabled = true;
+        status.TextWrapping = selectedName.TextWrapping = trafficTitle.TextWrapping = TextWrapping.Wrap;
+        status.TextTrimming = selectedName.TextTrimming = trafficTitle.TextTrimming = TextTrimming.None;
+        counters.IsTextSelectionEnabled = configuration.IsTextSelectionEnabled = reveal.IsTextSelectionEnabled = true;
         reveal.Visibility = Visibility.Collapsed;
         var actions = Commands(monitor, ActionButton("Refresh", () => ReadNetworkAsync(true), true));
-        var readings = new Grid { ColumnSpacing = 20 };
-        readings.ColumnDefinitions.Add(new ColumnDefinition());
-        readings.ColumnDefinitions.Add(new ColumnDefinition());
-        readings.Children.Add(new StackPanel { Children = { Caption("↓  Receive  ·  solid"), receive } });
-        var upstream = new StackPanel { Children = { Caption("↑  Send  ·  dashed"), send } };
-        Grid.SetColumn(upstream, 1);
-        readings.Children.Add(upstream);
+        var readings = RustyUi.Cells(
+            (Group(Note("↓  Receive · solid"), receive), 1),
+            (Group(Note("↑  Send · dashed"), send), 1));
+        trafficPlot.Child = waitingForTraffic;
+        graphScale.Visibility = linkSummary.Visibility = Visibility.Collapsed;
         Button Navigate(string label, int page) => ActionButton(label, () => { GoTo(page); return Task.CompletedTask; });
-        var overview = PanelPage(
-            Card(new StackPanel { Spacing = 9, Children = {
-                Caption("Connection diagnosis   ·   Whole PC, not the selected adapter"), status, statusLine, advice, reading,
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children =
-                {
-                    Navigate("View checks", 2), Navigate("Outages", 3), Navigate("Preview report", 4)
-                } }
-            } }),
-            Card(new StackPanel
-            {
-                Spacing = 12, Children =
-                {
-                    trafficTitle, adapterChoice, readings, graph, graphScale, linkSummary,
-                    Message("Traffic may include local transfers and VPNs. Link speed is not internet speed. Selection does not change routing."),
-                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children =
-                    {
-                        Navigate("Inspect adapter", 1),
-                        ActionButton("Use automatic selection", UseAutomaticAsync)
-                    } }
-                }
-            }));
-        AddPage("Overview", "\uE774", overview, commands: actions);
+        var diagnosis = Card(Group(
+            Row(RustyUi.Inset(diagnosisIcon), Group(Note("Whole PC"), status), new Grid()),
+            reading, statusLine, evidence, RustyUi.Inset(Group(Caption("Next step"), advice)),
+            RustyUi.Toolbar(Navigate("View checks", 2), Navigate("Outages", 3), Navigate("Preview report", 4))));
+        diagnosis.VerticalAlignment = VerticalAlignment.Top;
+        var traffic = Card(Group(trafficTitle, adapterChoice, readings, trafficPlot, graphScale, linkSummary,
+            RustyUi.Toolbar(Navigate("Inspect adapter", 1), ActionButton("Use automatic selection", UseAutomaticAsync)),
+            Note("Traffic includes local transfers and VPNs. Link speed isn’t internet speed. Selection doesn’t change routing.")));
+        AddPage("Overview", "\uE774", PanelPage(RustyUi.Pair(diagnosis, traffic, 790, .72)), commands: actions);
 
+        adapters.ItemContainerStyle = StyleFor("ResultItem");
+        var adapterHeader = RateHeading("Adapter");
+        adapterHeader.Margin = new(12, 0, 14, 5);
+        adapters.Header = adapterHeader;
+        adapters.Visibility = Visibility.Collapsed;
+        adapterEmpty.Child = EmptyInset("\uE968", "No reading yet", "Refresh to list this PC’s network adapters.");
         details.Children.Add(selectedName);
         details.Children.Add(counters);
+        details.Children.Add(RustyUi.Inset(Group(RateHeading("Counter"), speed.Counter("Link speed"),
+            bytes.Counter("Bytes"), errors.Counter("Errors"), discards.Counter("Discards"))));
+        details.Children.Add(Note("Counts are cumulative since the driver’s last reset."));
         details.Children.Add(signalMeter);
         details.Children.Add(signalNote);
-        details.Children.Add(ActionButton("Show or hide IP configuration", RevealAsync));
+        details.Children.Add(configuration);
+        revealAction = ActionButton("Show IP configuration", RevealAsync);
+        details.Children.Add(revealAction);
         details.Children.Add(reveal);
-        details.Children.Add(Message("Addresses and gateways are local Windows settings, not reachability tests. Errors, discards and byte counts are cumulative since the driver’s last reset."));
-        var adapterPage = PanelPage(
-            Card(new StackPanel { Spacing = 8, Children = {
-                lastReading, adapterEmpty, adapters, ActionButton("Use automatic selection", UseAutomaticAsync),
-                Message("Automatic selection prefers a connected gateway, then hardware. It does not change routing.")
-            } }),
-            Card(details));
+        details.Children.Add(Note("Configured addresses and gateways are local settings, not reachability tests."));
+        var inventory = Card(Group(lastReading, adapterEmpty, adapters, ActionButton("Use automatic selection", UseAutomaticAsync),
+            Note("Automatic selection prefers a connected gateway, then hardware. It doesn’t change routing.")));
+        var adapterPage = PanelPage(RustyUi.Pair(inventory, Card(Group(inspectorHint, details)), 820, 1.12));
         adapterPage.IsTabStop = false;
         adapterPage.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
         {
@@ -159,14 +223,11 @@ public sealed partial class MainWindow
         });
         AddPage("Adapters", "\uE968", adapterPage, commands: Commands(ActionButton("Refresh", () => ReadNetworkAsync(true), true)));
         BuildChecks();
-        AddPage("History", "\uE81C", PanelPage(Card(new StackPanel
-        {
-            Spacing = 9, Children =
-            {
-                Heading("Observed internet loss"), historyNote,
-                Message("Windows status only. A gap of over five seconds or an unknown reading ends an observation, not necessarily an outage. The last 64 periods stay in memory.")
-            }
-        }), periods, CheckHistory()), RefreshChecksAsync, Commands(ActionButton("Refresh", () => ReadNetworkAsync(true))));
+        var observations = Card(Group(Heading("Observed internet loss"), historyNote,
+            new ScrollViewer { Content = periods, MaxHeight = 220 },
+            Note("Windows status only · Last 64 periods in memory. A gap over five seconds or an unknown reading ends the observation, not necessarily the outage.")));
+        AddPage("History", "\uE81C", PanelPage(observations, CheckHistory()), RefreshChecksAsync,
+            Commands(ActionButton("Refresh", () => ReadNetworkAsync(true))));
         BuildReport();
     }
 
@@ -185,16 +246,27 @@ public sealed partial class MainWindow
             localExpiry.Stop();
             localExpiry.Start();
             trafficTitle.Text = monitor.IsOn ? "Live adapter traffic" : $"Traffic at {result.Time}";
-            lastReading.Text = $"{result.Connected} of {result.Adapters.Length} connected   ·   {result.Time}   ·   ↓ Receive   ↑ Send";
-            adapterEmpty.Text = result.Available ? "No non-loopback adapters listed." : "Couldn’t read adapters. Refresh to retry.";
-            adapterEmpty.Visibility = ShowIf(result.Adapters.Length == 0);
+            lastReading.Text = $"{result.Connected} of {result.Adapters.Length} connected   ·   {result.Time}";
+            if (result.Adapters.Length == 0 && (old?.Available != result.Available || old?.Adapters.Length != 0))
+                adapterEmpty.Child = result.Available
+                    ? EmptyInset("\uE968", "No adapters listed", "Windows did not return any non-loopback adapters.")
+                    : EmptyInset("\uE7BA", "Adapters unavailable", "Refresh to retry the Windows reading.");
+            adapterChoice.IsEnabled = result.Adapters.Length > 0;
+            adapters.Visibility = ShowIf(adapterChoice.IsEnabled);
+            adapterEmpty.Visibility = ShowIf(!adapterChoice.IsEnabled);
             if (old == null || !old.Adapters.Select(Identity).SequenceEqual(result.Adapters.Select(Identity)))
             {
                 changing = true;
                 try
                 {
-                    adapterRows = result.Adapters.Select(_ => Message("")).ToArray();
-                    adapters.ItemsSource = adapterRows;
+                    adapterRows = result.Adapters.Select(_ => new RateCells()).ToArray();
+                    adapters.ItemsSource = result.Adapters.Select((a, i) =>
+                    {
+                        var name = Group(RustyUi.Cell(a.Name), Note($"{a.Medium} · {a.Link}"));
+                        name.Spacing = 2;
+                        ToolTipService.SetToolTip(name, a.Name);
+                        return RateRow(name, adapterRows[i].Rx, adapterRows[i].Tx);
+                    }).ToArray();
                     adapterChoice.ItemsSource = result.Adapters.Select(a => $"{a.Name}   ·   {a.Link}").ToArray();
                 }
                 finally { changing = false; }
@@ -202,7 +274,10 @@ public sealed partial class MainWindow
             for (int i = 0; i < adapterRows.Length; i++)
             {
                 var row = result.Adapters[i];
-                adapterRows[i].Text = $"{row.Name}   ·   {row.Medium}   ·   {row.Link}     ↓ {row.Receive ?? "—"}     ↑ {row.Send ?? "—"}";
+                adapterRows[i].Rx.Text = row.Receive ?? "—";
+                adapterRows[i].Tx.Text = row.Send ?? "—";
+                AutomationProperties.SetName((Grid)adapters.Items[i],
+                    $"{row.Name}, {row.Medium}, {row.Link}, receive {adapterRows[i].Rx.Text}, send {adapterRows[i].Tx.Text}");
             }
             int index = Array.FindIndex(result.Adapters, a => a.Id == pinned);
             if (index < 0)
@@ -213,13 +288,7 @@ public sealed partial class MainWindow
             SelectAdapter(index);
             historyNote.Text = $"Since {result.Since}   ·   Through {result.Time}   ·   " +
                 (result.Protocol == null ? "Windows status unavailable" : result.Outages.Length == 0 ? "No loss observed" : $"{result.Outages.Length} observed periods");
-            if (old == null || !old.Outages.SequenceEqual(result.Outages))
-            {
-                periods.Children.Clear();
-                foreach (var period in result.Outages)
-                    periods.Children.Add(Card(new StackPanel { Spacing = 4, Children = {
-                        Heading($"{period.Start}   ·   {period.Initial}"), Message($"{period.Duration}   ·   {period.End}") } }));
-            }
+            if (old == null || !old.Outages.SequenceEqual(result.Outages)) DisplayPeriods(old?.Outages, result.Outages);
         }
         catch
         {
@@ -229,6 +298,29 @@ public sealed partial class MainWindow
         finally { reading.Visibility = Visibility.Collapsed; sampling = false; }
 
         static (string, string, string, string) Identity(Adapter row) => (row.Id, row.Name, row.Medium, row.Link);
+    }
+
+    private void DisplayPeriods(Period[]? previous, Period[] rows)
+    {
+        if (latestDuration != null && previous is { Length: > 0 } && previous.Length == rows.Length &&
+            previous[0] with { Duration = rows[0].Duration } == rows[0] && previous.Skip(1).SequenceEqual(rows.Skip(1)))
+        {
+            latestDuration.Text = rows[0].Duration;
+            return;
+        }
+        periods.Children.Clear();
+        latestDuration = null;
+        if (rows.Length == 0) return;
+        Grid Line(string start, string initial, string end, TextBlock duration, bool heading = false) =>
+            RustyUi.Cells((Note(start), 1.25), (heading ? Note(initial) : Message(initial), 1),
+                (heading ? Note(end) : Message(end), 1.25), (duration, .72));
+        periods.Children.Add(Line("Started", "Initial state", "Last status", RustyUi.Cell("Duration", true, true), true));
+        foreach (var period in rows)
+        {
+            var duration = RustyUi.Cell(period.Duration, numeric: true);
+            latestDuration ??= duration;
+            periods.Children.Add(Line(period.Start, period.Initial, period.End, duration));
+        }
     }
 
     private void PinAdapter(int index)
@@ -264,20 +356,26 @@ public sealed partial class MainWindow
         try { adapters.SelectedIndex = adapterChoice.SelectedIndex = index; }
         finally { changing = false; }
         details.Visibility = ShowIf(next != null);
+        inspectorHint.Visibility = ShowIf(next == null);
         receive.Text = next?.Receive ?? "—";
         send.Text = next?.Send ?? "—";
         chartSeconds = Math.Clamp(Math.Ceiling(next?.Samples.FirstOrDefault()?.Age ?? 0), 15, 120);
-        graphScale.Text = next?.Peak is string peak
-            ? $"{(pinned == null ? "Automatic" : "Selected")}   ·   Last {chartSeconds:0} s   ·   Peak {peak}   ·   Gaps break the line"
-            : "Two connected samples are needed. Turn on Live or refresh again within five seconds.";
-        linkSummary.Text = next == null ? "" : $"{next.Medium}   ·   {next.Link}" +
+        var plot = next?.Peak == null ? (UIElement)waitingForTraffic : graph;
+        if (trafficPlot.Child != plot) trafficPlot.Child = plot;
+        graphScale.Visibility = ShowIf(next?.Peak != null);
+        graphScale.Text = $"Last {chartSeconds:0} s   ·   Peak {next?.Peak}   ·   Gaps break the line";
+        linkSummary.Visibility = ShowIf(next != null);
+        linkSummary.Text = next == null ? "" : $"{(pinned == null ? "Automatic" : "Selected")}   ·   {next.Medium}   ·   {next.Link}" +
             (next.Speed == null ? "" : $"   ·   Link ↓ / ↑ {next.Speed}") + (next.Signal == null ? "" : $"   ·   {next.Signal}");
         DrawTraffic();
         if (next == null) return;
         selectedName.Text = next.Name;
-        counters.Text = $"{next.Description}\n{next.Medium}   ·   {next.Link}   ·   MTU {next.Mtu}\n" +
-            $"Receive / send   ·   Link speed {next.Speed ?? "—"}\nBytes   {next.Bytes}\nErrors   {next.Errors}\nDiscards   {next.Discards}" +
-            $"\n\nIP configuration   ·   {next.Config ?? "Unavailable"}";
+        counters.Text = $"{next.Description}\n{next.Medium}   ·   {next.Link}   ·   MTU {next.Mtu}";
+        speed.Update(next.Speed);
+        bytes.Update(next.Bytes);
+        errors.Update(next.Errors);
+        discards.Update(next.Discards);
+        configuration.Text = next.Config ?? "IP configuration unavailable";
         signalMeter.Visibility = ShowIf(next.Dbm.HasValue);
         if (next.Dbm is int dbm)
         {
@@ -295,7 +393,8 @@ public sealed partial class MainWindow
         graph.Children.Clear();
         if (current?.Peak == null || graph.ActualWidth <= 0) return;
         double peak = Math.Max(1, current.Samples.Max(s => Math.Max(s.Rx ?? 0, s.Tx ?? 0)));
-        foreach (double y in new[] { 2d, 52d, 102d })
+        double bottom = graph.Height - 3;
+        foreach (double y in new[] { 3d, graph.Height / 2, bottom })
             graph.Children.Add(new Line { X1 = 0, X2 = graph.ActualWidth, Y1 = y, Y2 = y,
                 Stroke = send.Foreground, Opacity = 0.2 });
         foreach (bool inbound in new[] { true, false })
@@ -315,7 +414,7 @@ public sealed partial class MainWindow
                     if (!inbound) line.StrokeDashArray = new DoubleCollection { 3, 2 };
                     graph.Children.Add(line);
                 }
-                var point = new Point((1 - sample.Age / chartSeconds) * graph.ActualWidth, 102 - 100 * value / peak);
+                var point = new Point((1 - sample.Age / chartSeconds) * graph.ActualWidth, bottom - (bottom - 3) * value / peak);
                 if (line.Points.Count == 0)
                 {
                     var dot = new Ellipse { Width = 5, Height = 5, Fill = line.Stroke };
@@ -333,6 +432,7 @@ public sealed partial class MainWindow
         revealVersion++;
         reveal.Text = "";
         reveal.Visibility = Visibility.Collapsed;
+        if (revealAction != null) revealAction.Content = "Show IP configuration";
     }
 
     private async Task RevealAsync()
@@ -346,6 +446,7 @@ public sealed partial class MainWindow
             ? string.Join(", ", ip.GetProperty(key).EnumerateArray().Select(v => v.GetString())) : "None listed";
         reveal.Text = $"Snapshot at {snapshot?.Time}   ·   Configured addresses only\nLocal   {Values("local")}\nGateways   {Values("gateways")}\nDNS   {Values("dns")}";
         reveal.Visibility = Visibility.Visible;
+        if (revealAction != null) revealAction.Content = "Hide IP configuration";
     }
 
     partial void OnPreviewClosed()

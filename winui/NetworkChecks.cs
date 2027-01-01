@@ -27,31 +27,30 @@ public sealed partial class MainWindow
     private readonly TextBlock totals = Message("");
     private readonly StackPanel trend = new() { Spacing = 6 };
     private readonly StackPanel currentTrial = new() { Spacing = 8 };
-    private readonly ListView priorChecks = new() { MaxHeight = 182 };
+    private readonly ListView priorChecks = new() { MaxHeight = 252 };
     private readonly Canvas checkGraph = new() { Height = 108, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
-    private readonly TextBlock checkScale = Message("");
-    private readonly TextBlock noChecks = Message("No completed or cancelled checks in this session.");
+    private readonly TextBlock checkScale = Note("");
+    private readonly Border noChecks = EmptyInset("\uE81C", "No rounds recorded",
+        "Completed or cancelled rounds from Online checks appear here for this session.");
     private readonly StackPanel inspection = new() { Spacing = 8 };
-    private readonly StackPanel startControls = new() { Orientation = Orientation.Horizontal, Spacing = 10 };
+    private readonly Border startControls = new();
+    private readonly Border checkResults = new();
     private Trial[] history = [];
     private bool reviewing, checking, readingChecks;
 
-    private StackPanel Commands(params UIElement[] items)
+    private Panel Commands(params UIElement[] items)
     {
-        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var stop = ActionButton("Stop checks", StopChecksAsync);
         stops.Add(stop);
         stop.Visibility = Visibility.Collapsed;
-        panel.Children.Add(stop);
-        foreach (var item in items) panel.Children.Add(item);
-        return panel;
+        return RustyUi.Toolbar([stop, .. items]);
     }
 
     private void BuildChecks()
     {
         AutomationProperties.SetName(rounds, "Number of online check rounds");
-        startControls.Children.Add(rounds);
-        startControls.Children.Add(ActionButton("Review requests…", ReviewChecksAsync, true));
+        checkProgress.TextWrapping = TextWrapping.Wrap;
+        startControls.Child = RustyUi.Toolbar(rounds, ActionButton("Review requests…", ReviewChecksAsync, true));
         checkTimer.Tick += async (_, _) => await GuardAsync(RefreshChecksAsync);
         localExpiry.Tick += async (_, _) => { localExpiry.Stop(); MarkStale(); await GuardAsync(RefreshEvidenceAsync); };
         evidenceExpiry.Tick += async (_, _) => { evidenceExpiry.Stop(); await GuardAsync(RefreshEvidenceAsync); };
@@ -60,26 +59,30 @@ public sealed partial class MainWindow
         {
             if (checking) await GuardAsync(StopChecksAsync);
         });
-        AddPage("Online checks", "\uE774", PanelPage(
-            Card(new StackPanel { Spacing = 10, Children =
-            {
-                Heading("Optional Microsoft connectivity check"),
-                Message("Every round uses the PC’s current route, not the adapter selected on Overview. Opening this page does not connect."),
-                Message("1   Windows DNS lookup for www.msftconnecttest.com\n2   GET http://www.msftconnecttest.com/connecttest.txt\n3   HEAD https://www.microsoft.com/"),
-                Message("Each phase has 5 seconds, with 2 seconds between rounds. HTTP requires status 200 and the exact expected text, with no redirects. HTTPS independently checks the certificate and headers even if the first lookup fails. No cookies, sign-in or custom destinations."),
-                startControls
-            } }),
-            Card(new StackPanel { Spacing = 9, Children = { checkProgress, totals, currentTrial } }),
-            Card(new StackPanel { Spacing = 9, Children =
-            {
-                Heading("HTTPS response time by round"), trend,
-                Message("Median uses completed connections. Jitter measures changes between adjacent successful rounds. A failed round breaks that sequence. These are request times, not ping.")
-            } })), RefreshChecksAsync, Commands());
+        static Grid Request(string method, string destination) =>
+            RustyUi.Cells((RustyUi.Cell(method, muted: true), .8), (Message(destination), 3.5));
+        var review = Card(Group(Heading("Microsoft connectivity check"),
+            Message("Optional · Uses the PC’s current route, not the adapter selected on Overview. Nothing connects until you approve."),
+            RustyUi.Inset(Group(Request("DNS", "Windows lookup for www.msftconnecttest.com"),
+                Request("GET", "http://www.msftconnecttest.com/connecttest.txt"),
+                Request("HEAD", "https://www.microsoft.com/"))),
+            startControls, Note("Ctrl+R to review · Esc to stop · 5 seconds per phase · 2 seconds between rounds"),
+            Note("HTTP requires status 200 and exact text with no redirects. HTTPS checks the certificate and headers even if the first lookup fails. No cookies, sign-in or custom destinations.")));
+        review.VerticalAlignment = VerticalAlignment.Top;
+        var results = Group(Card(Group(checkProgress, totals, currentTrial)),
+            Card(Group(Heading("HTTPS response by round"), trend,
+                Note("Median uses completed connections. Jitter compares adjacent successful rounds; failure breaks the sequence. Times measure requests, not ping."))));
+        AddPage("Online checks", "\uE774", PanelPage(RustyUi.Pair(review, results, 780, .87)),
+            RefreshChecksAsync, Commands());
     }
 
     private Border CheckHistory()
     {
         AutomationProperties.SetName(priorChecks, "Last 60 rounds, most recent first");
+        priorChecks.ItemContainerStyle = StyleFor("ResultItem");
+        var header = HistoryRow("Time", "Result", "HTTPS", true);
+        header.Margin = new(12, 0, 14, 5);
+        priorChecks.Header = header;
         priorChecks.SelectionChanged += (_, _) => Inspect(inspection, history.ElementAtOrDefault(priorChecks.SelectedIndex));
         AutomationProperties.SetName(checkGraph, "HTTPS response times in attempt order, oldest to newest");
         checkGraph.SizeChanged += (_, _) => DrawChecks();
@@ -101,11 +104,15 @@ public sealed partial class MainWindow
             priorChecks.SelectedIndex = Nearest(args.GetPosition(checkGraph).X);
             priorChecks.ScrollIntoView(priorChecks.SelectedItem);
         };
-        return Card(new StackPanel { Spacing = 8, Children =
-        {
-            Heading("Online checks · last 60 rounds"), noChecks, checkGraph, checkScale, priorChecks, inspection
-        } });
+        checkResults.Child = Group(checkGraph, checkScale,
+            RustyUi.Pair(priorChecks, RustyUi.Inset(inspection), 765, 1.1));
+        checkResults.Visibility = Visibility.Collapsed;
+        return Card(Group(Heading("Online checks · last 60 rounds"), noChecks, checkResults));
     }
+
+    private static Grid HistoryRow(string time, string result, string duration, bool header = false) =>
+        RustyUi.Cells((RustyUi.Cell(time, muted: true), 1.5), (RustyUi.Cell(result, muted: header), 1.7),
+            (RustyUi.Cell(duration, true, header), .85));
 
     private void DrawChecks()
     {
@@ -187,8 +194,13 @@ public sealed partial class MainWindow
     private void DisplayAssessment(Assessment result)
     {
         status.Text = result.Title;
+        diagnosisIcon.Glyph = result.Tone switch
+        {
+            "positive" => "\uE73E", "caution" => "\uE7BA", "offline" => "\uEB5E", _ => "\uE774"
+        };
         statusLine.Text = (snapshot == null ? "" : $"{snapshot.Time}   ·   ") + result.Windows;
-        advice.Text = $"{result.Evidence}\nNext: {result.Next}" +
+        evidence.Text = result.Evidence;
+        advice.Text = result.Next +
             (result.Notes.Length > 0 ? "\n" + string.Join("\n", result.Notes) : "");
         AutomationProperties.SetName(status, $"Connection diagnosis · {result.Tone}: {result.Title}");
     }
@@ -215,10 +227,12 @@ public sealed partial class MainWindow
         DisplayAssessment(state.Assessment);
         checkProgress.Text = state.Progress ?? (checking ? "Starting approved batch…" : "No checks yet");
         totals.Text = state.Stats ?? "";
+        totals.Visibility = ShowIf(state.Stats != null);
         if (state.Notice != null) Notify(state.Notice);
         Inspect(currentTrial, state.Trials.LastOrDefault());
         trend.Children.Clear();
-        if (state.Trials.Length == 0) trend.Children.Add(Message("Review requests to start a batch. Esc stops remaining checks."));
+        if (state.Trials.Length == 0)
+            trend.Children.Add(EmptyInset("\uE9D9", "Start a batch", "Choose the number of rounds, then review the requests."));
         double max = Math.Max(1, state.Trials.MaxBy(row => row.Ms)?.Ms ?? 1);
         for (int i = 0; i < state.Trials.Length; i++)
         {
@@ -226,17 +240,32 @@ public sealed partial class MainWindow
             var bar = new ProgressBar { Maximum = max, Value = trial.Ms ?? 0, VerticalAlignment = VerticalAlignment.Center };
             string value = trial.Ms is double ms ? $"{ms:0.##} ms" : trial.Title;
             AutomationProperties.SetName(bar, $"Round {i + 1}: {value}");
-            trend.Children.Add(Row(Caption($"{i + 1}"), bar, Message(value)));
-            var timings = Message(string.Join("   ·   ", trial.Phases.Select(p => $"{p.Name} {p.Time ?? p.Outcome}")));
+            var time = RustyUi.Cell(value, numeric: true);
+            time.TextWrapping = TextWrapping.Wrap;
+            time.TextTrimming = TextTrimming.None;
+            trend.Children.Add(RustyUi.Cells((Note($"Round {i + 1}"), .9), (bar, 2.2), (time, 1.35)));
+            var timings = Note(string.Join("   ·   ", trial.Phases.Select(p => $"{p.Name} {p.Time ?? p.Outcome}")));
             ToolTipService.SetToolTip(timings, string.Join("\n", trial.Phases.Select(p => $"{p.Name}: {p.Outcome}")));
             trend.Children.Add(timings);
         }
-        if (checking && history.Length == state.History.Length) return;
+        if (history.Length == state.History.Length && history.Zip(state.History).All(pair =>
+            pair.First.Time == pair.Second.Time && pair.First.Title == pair.Second.Title &&
+            pair.First.Phases.SequenceEqual(pair.Second.Phases))) return;
+        var selected = history.ElementAtOrDefault(priorChecks.SelectedIndex);
         history = state.History;
         noChecks.Visibility = ShowIf(history.Length == 0);
-        priorChecks.Visibility = ShowIf(history.Length > 0);
-        priorChecks.ItemsSource = history.Select(t => $"{t.Time}   ·   {t.Title}   ·   HTTPS {t.Phases[2].Time ?? "—"}").ToArray();
-        priorChecks.SelectedIndex = history.Length == 0 ? -1 : 0;
+        checkResults.Visibility = ShowIf(history.Length > 0);
+        priorChecks.ItemsSource = history.Select(t =>
+        {
+            string elapsed = t.Phases[2].Time ?? "—";
+            var row = HistoryRow(t.Time, t.Title, elapsed);
+            string description = $"{t.Time} · {t.Title} · HTTPS {elapsed}";
+            AutomationProperties.SetName(row, description);
+            ToolTipService.SetToolTip(row, description);
+            return row;
+        }).ToArray();
+        int match = selected == null ? -1 : Array.FindIndex(history, t => t.Time == selected.Time && t.Title == selected.Title);
+        priorChecks.SelectedIndex = history.Length == 0 ? -1 : Math.Max(0, match);
         DrawChecks();
     }
 
@@ -244,9 +273,12 @@ public sealed partial class MainWindow
     {
         panel.Children.Clear();
         if (trial == null) return;
-        panel.Children.Add(Label($"{trial.Time}   ·   {trial.Title}"));
+        panel.Children.Add(Note(trial.Time));
+        panel.Children.Add(Message(trial.Title));
         panel.Children.Add(Message(trial.Detail));
+        panel.Children.Add(RustyUi.Cells((Caption("Phase"), .9), (Caption("Result"), 2.2), (RustyUi.Cell("Time", true, true), 1)));
         foreach (var phase in trial.Phases)
-            panel.Children.Add(Row(Label(phase.Name), Message(phase.Outcome), Caption(phase.Time ?? "—")));
+            panel.Children.Add(RustyUi.Cells((Message(phase.Name), .9), (Message(phase.Outcome), 2.2),
+                (RustyUi.Cell(phase.Time ?? "—", true), 1)));
     }
 }
