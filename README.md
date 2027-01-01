@@ -72,7 +72,7 @@ Checks use the system route and direct requests without application proxies, aut
 
 By default reports omit adapter names, descriptions, interface identifiers and all IP addresses. They retain timestamps, interface types, configuration counts, signal, counters, check outcomes and timings. You can explicitly include names, descriptions and IP configuration; **Copy report** and **Save as** then ask for confirmation. Leaving Report resets the option. Review before sharing, especially with clipboard history or synced folders.
 
-The app does not scan for devices or Wi-Fi networks, inspect packets, read credentials, probe arbitrary hosts or change networking settings. It does not record SSIDs, MAC addresses, returned page content or redirect destinations. Only appearance preferences and the running-instance lock are kept under `%LOCALAPPDATA%\Rusty\Network.WinUI`; reports are saved only where you choose.
+The app does not scan for devices or Wi-Fi networks, inspect packets, read credentials, probe arbitrary hosts or change networking settings. It does not record SSIDs, MAC addresses, returned page content or redirect destinations. Appearance preferences, optional update settings and the running-instance lock are kept under `%LOCALAPPDATA%\Rusty\Network.WinUI`; reports are saved only where you choose.
 
 ## Keyboard
 
@@ -86,6 +86,13 @@ Use **Tab** or **Shift+Tab** to move between controls and **Enter** to activate 
 | Ctrl+R | Review online requests; does not run them |
 | Esc | Dismiss the confirmation or stop running checks |
 | Ctrl+Shift+C / Ctrl+S | Copy / save the frozen preview on Report |
+
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
 
 ## Worksets and offline guide
 
